@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,11 +9,12 @@ const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT ?? 4173);
 const REFRESH_INTERVAL_MS = 2 * 60 * 60 * 1000;
 const DATA_FILE = path.join(ROOT, 'data', 'stations.json');
-const SOURCE_URL = 'https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=tle';
+const SOURCE_URL = 'https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=json';
 const STATIC_FILES = new Map([
   ['/', ['public/index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['public/index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['public/app.js', 'text/javascript; charset=utf-8']],
+  ['/orbit-core.js', ['public/orbit-core.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['public/styles.css', 'text/css; charset=utf-8']],
   ['/vendor/satellite.es.js', ['public/vendor/satellite.es.js', 'text/javascript; charset=utf-8']],
   ['/vendor/LICENSE.satellite.md', ['public/vendor/LICENSE.satellite.md', 'text/plain; charset=utf-8']],
@@ -41,39 +42,43 @@ function sendJson(response, status, value, headers = {}) {
   });
 }
 
-function checksumValid(line) {
-  if (!/^([12] )[0-9A-Z ]{67}[0-9]$/.test(line)) return false;
-  const sum = [...line.slice(0, 68)].reduce((total, char) => (
-    total + (/[0-9]/.test(char) ? Number(char) : char === '-' ? 1 : 0)
-  ), 0);
-  return sum % 10 === Number(line[68]);
-}
-
 function validObject(object) {
+  const omm = object?.omm;
   return object
     && typeof object.name === 'string'
     && object.name.trim().length > 0
     && typeof object.catalogueId === 'string'
     && /^\d{1,6}$/.test(object.catalogueId)
-    && typeof object.line1 === 'string'
-    && typeof object.line2 === 'string'
-    && object.line1.slice(2, 7).trim() === object.catalogueId
-    && object.line2.slice(2, 7).trim() === object.catalogueId
-    && checksumValid(object.line1)
-    && checksumValid(object.line2);
+    && omm
+    && Number.isInteger(Number(omm.NORAD_CAT_ID))
+    && String(omm.NORAD_CAT_ID) === object.catalogueId
+    && typeof omm.OBJECT_NAME === 'string'
+    && typeof omm.EPOCH === 'string'
+    && !Number.isNaN(Date.parse(omm.EPOCH))
+    && ['MEAN_MOTION', 'ECCENTRICITY', 'INCLINATION', 'RA_OF_ASC_NODE',
+      'ARG_OF_PERICENTER', 'MEAN_ANOMALY', 'BSTAR', 'MEAN_MOTION_DOT', 'MEAN_MOTION_DDOT']
+      .every((field) => Number.isFinite(Number(omm[field])))
+    && Number(omm.MEAN_MOTION) > 0
+    && Number(omm.ECCENTRICITY) >= 0
+    && Number(omm.ECCENTRICITY) < 1;
 }
 
-function parseTle(text) {
-  const lines = text.split(/\r?\n/).map((line) => line.trimEnd()).filter(Boolean);
-  if (!lines.length || lines.length % 3 !== 0) throw new Error('Unexpected TLE catalogue format');
-  const objects = [];
-  for (let index = 0; index < lines.length; index += 3) {
-    const [name, line1, line2] = lines.slice(index, index + 3);
-    const catalogueId = line1?.slice(2, 7).trim();
-    const item = { name: name.replace(/^0 /, '').trim(), catalogueId, line1, line2 };
-    if (!validObject(item)) throw new Error(`Invalid TLE entry near catalogue object ${index / 3 + 1}`);
-    objects.push(item);
+export { validObject };
+
+export function parseOmm(text) {
+  let records;
+  try {
+    records = JSON.parse(text);
+  } catch {
+    throw new Error('Unexpected OMM catalogue format');
   }
+  if (!Array.isArray(records) || !records.length) throw new Error('Empty OMM catalogue');
+  const objects = records.map((omm) => ({
+    name: omm?.OBJECT_NAME,
+    catalogueId: String(omm?.NORAD_CAT_ID ?? ''),
+    omm,
+  }));
+  if (!objects.every(validObject)) throw new Error('Invalid OMM catalogue entry');
   return objects;
 }
 
@@ -96,6 +101,25 @@ function browserId(request, response) {
   return id;
 }
 
+export async function persistSnapshot(snapshot, file = DATA_FILE) {
+  if (!snapshot || !Array.isArray(snapshot.objects) || !snapshot.objects.length
+      || !snapshot.objects.every(validObject)
+      || typeof snapshot.source !== 'string'
+      || typeof snapshot.sourceUrl !== 'string'
+      || typeof snapshot.retrievedAt !== 'string') {
+    throw new Error('Refusing to replace catalogue with invalid data');
+  }
+  const serialized = `${JSON.stringify(snapshot, null, 2)}\n`;
+  const temporary = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await writeFile(temporary, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    await rename(temporary, file);
+  } finally {
+    await unlink(temporary).catch(() => {});
+  }
+  return { ...snapshot, sha256: createHash('sha256').update(serialized).digest('hex') };
+}
+
 async function refreshCatalogue() {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
@@ -105,28 +129,29 @@ async function refreshCatalogue() {
       headers: { Accept: 'text/plain' },
     });
     if (!result.ok) throw new Error(`CelesTrak returned HTTP ${result.status}`);
-    const objects = parseTle(await result.text());
+    const objects = parseOmm(await result.text());
     const snapshot = {
       source: 'CelesTrak public GP catalogue — stations',
       sourceUrl: SOURCE_URL,
       retrievedAt: new Date().toISOString(),
       objects,
     };
-    const serialized = `${JSON.stringify(snapshot, null, 2)}\n`;
-    await writeFile(DATA_FILE, serialized, { encoding: 'utf8', mode: 0o600 });
-    return { ...snapshot, sha256: createHash('sha256').update(serialized).digest('hex') };
+    return await persistSnapshot(snapshot);
   } finally {
     clearTimeout(timeout);
   }
 }
 
-const server = http.createServer(async (request, response) => {
+function createServer() {
+  return http.createServer(async (request, response) => {
   if (!isLoopback(request.socket.remoteAddress)) {
     sendJson(response, 403, { error: 'Loopback clients only' });
     return;
   }
   const rawTarget = request.url ?? '/';
-  if (/%2e|%2f|%5c|\\|[\u0000-\u001f]/i.test(rawTarget)) {
+  const rawPath = rawTarget.split('?', 1)[0];
+  if (/%2e|%2f|%5c|\\|[\u0000-\u001f]/i.test(rawTarget)
+      || /(?:^|\/)\.{1,2}(?:\/|$)/.test(rawPath)) {
     sendJson(response, 400, { error: 'Invalid request path' });
     return;
   }
@@ -190,8 +215,17 @@ const server = http.createServer(async (request, response) => {
   } catch {
     sendJson(response, 404, { error: 'Not found' });
   }
-});
+  });
+}
 
-server.listen(PORT, HOST, () => {
-  console.log(`AVA Orbit is running at http://${HOST}:${PORT}`);
-});
+export function startServer(port = PORT) {
+  const server = createServer();
+  server.listen(port, HOST, () => {
+    console.log(`AVA Orbit is running at http://${HOST}:${port}`);
+  });
+  return server;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  startServer();
+}

@@ -1,12 +1,5 @@
-import {
-  eciToGeodetic,
-  gstime,
-  propagate,
-  radiansToDegrees,
-  twoline2satrec,
-} from './vendor/satellite.es.js';
-
-const MAX_EPOCH_DISTANCE_MS = 7 * 24 * 60 * 60 * 1000;
+import { epochForObject, formatUtcInput, makeCsv, parseUtcInput, propagatePosition, validSnapshot } from './orbit-core.js';
+import { eciToGeodetic, gstime, json2satrec, propagate, radiansToDegrees } from './vendor/satellite.es.js';
 const $ = (id) => document.getElementById(id);
 const elements = {
   notice: $('notice'),
@@ -44,65 +37,8 @@ function setNotice(message, kind = '') {
   elements.notice.className = `notice ${kind}`.trim();
 }
 
-function asIsoEpoch(line1) {
-  const yy = Number(line1.slice(18, 20));
-  const year = yy >= 57 ? 1900 + yy : 2000 + yy;
-  const day = Number(line1.slice(20, 32));
-  if (!Number.isFinite(day) || day < 1 || day >= 367) return null;
-  const date = new Date(Date.UTC(year, 0, 1) + (day - 1) * 86_400_000);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
-}
-
-function dateInputValue(date) {
-  const d = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
-  return d.toISOString().slice(0, 19);
-}
-
-function csvCell(value) {
-  const text = String(value ?? '');
-  return `"${text.replaceAll('"', '""')}"`;
-}
-
-function validPosition(position) {
-  return position
-    && Number.isFinite(position.latitude)
-    && position.latitude >= -90 && position.latitude <= 90
-    && Number.isFinite(position.longitude)
-    && position.longitude >= -180 && position.longitude <= 180
-    && Number.isFinite(position.altitudeKm)
-    && position.altitudeKm >= 0
-    && Number.isFinite(position.speedKmPerSecond)
-    && position.speedKmPerSecond > 0;
-}
-
 function getSelectedDate() {
-  const date = new Date(elements.time.value);
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
-function calculate(object, date) {
-  const epoch = asIsoEpoch(object.line1);
-  if (!epoch) return { error: 'The element epoch is invalid.' };
-  if (Math.abs(date.getTime() - Date.parse(epoch)) > MAX_EPOCH_DISTANCE_MS) {
-    return { error: 'Propagation withheld: selected time is more than seven days from this element epoch.' };
-  }
-  const satrec = twoline2satrec(object.line1, object.line2);
-  const result = propagate(satrec, date);
-  if (!result?.position || !result?.velocity) return { error: 'SGP4 could not calculate a position for this time.' };
-  const geo = eciToGeodetic(result.position, gstime(date));
-  const latitude = radiansToDegrees(geo.latitude);
-  const longitude = radiansToDegrees(geo.longitude);
-  const speedKmPerSecond = Math.hypot(result.velocity.x, result.velocity.y, result.velocity.z);
-  const position = {
-    latitude,
-    longitude,
-    altitudeKm: geo.height,
-    speedKmPerSecond,
-    epoch,
-    time: date.toISOString(),
-    eci: result.position,
-  };
-  return validPosition(position) ? { position } : { error: 'SGP4 returned invalid position data.' };
+  return parseUtcInput(elements.time.value);
 }
 
 function updateResults() {
@@ -127,7 +63,7 @@ function updateResults() {
     const name = document.createElement('strong');
     name.textContent = item.name;
     const id = document.createElement('span');
-    id.textContent = `NORAD ${item.catalogueId} · epoch ${asIsoEpoch(item.line1)?.slice(0, 10) ?? 'invalid'}`;
+    id.textContent = `NORAD ${item.catalogueId} · epoch ${epochForObject(item)?.slice(0, 10) ?? 'invalid'}`;
     button.append(name, id);
     button.addEventListener('click', () => selectObject(item));
     li.append(button);
@@ -145,7 +81,7 @@ function updatePosition() {
     elements.status.className = 'position-status warning';
     return;
   }
-  const result = calculate(selected, date);
+  const result = propagatePosition(selected, date);
   if (!result.position) {
     elements.status.textContent = result.error;
     elements.status.className = 'position-status warning';
@@ -181,15 +117,15 @@ function sampleTrack() {
   if (!selected) return [];
   const current = getSelectedDate();
   if (!current) return [];
-  const satrec = twoline2satrec(selected.line1, selected.line2);
-  const periodMinutes = 1440 / Number(selected.line2.slice(52, 63));
+  const satrec = json2satrec(selected.omm);
+  const periodMinutes = 1440 / Number(selected.omm.MEAN_MOTION);
   if (!Number.isFinite(periodMinutes) || periodMinutes <= 0) return [];
   const samples = [];
   const halfPeriod = periodMinutes * 30_000;
   const increment = Math.max(60_000, halfPeriod / 45);
   for (let time = current.getTime() - halfPeriod; time <= current.getTime() + halfPeriod; time += increment) {
     const date = new Date(time);
-    if (Math.abs(date.getTime() - Date.parse(asIsoEpoch(selected.line1))) > MAX_EPOCH_DISTANCE_MS) continue;
+    if (Math.abs(date.getTime() - Date.parse(epochForObject(selected))) > 7 * 24 * 60 * 60 * 1000) continue;
     const result = propagate(satrec, date);
     if (!result?.position) continue;
     const geo = eciToGeodetic(result.position, gstime(date));
@@ -322,26 +258,9 @@ function switchView(view) {
 }
 
 function exportCsv() {
-  if (!selected || !latestPosition || !validPosition(latestPosition)) return;
-  const row = [
-    selected.catalogueId,
-    selected.name,
-    latestPosition.time,
-    latestPosition.epoch,
-    snapshot.source,
-    snapshot.sourceUrl,
-    snapshot.retrievedAt,
-    snapshot.sha256,
-    latestPosition.latitude.toFixed(6),
-    latestPosition.longitude.toFixed(6),
-    latestPosition.altitudeKm.toFixed(3),
-    latestPosition.speedKmPerSecond.toFixed(6),
-  ];
-  const csv = [
-    ['catalogue_id', 'name', 'selected_time_utc', 'epoch_utc', 'source', 'source_url', 'retrieved_at', 'snapshot_sha256', 'latitude_deg', 'longitude_deg', 'altitude_km', 'speed_km_s'].map(csvCell).join(','),
-    row.map(csvCell).join(','),
-  ].join('\r\n');
-  const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }));
+  const csv = makeCsv(snapshot, selected, latestPosition);
+  if (!csv) return;
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
   const link = document.createElement('a');
   link.href = url;
   link.download = `ava-orbit-${selected.catalogueId}-${latestPosition.time.replaceAll(':', '-')}.csv`;
@@ -353,16 +272,8 @@ async function loadCatalogue() {
   const response = await fetch('/api/catalogue', { cache: 'no-store' });
   if (!response.ok) throw new Error('The local catalogue could not be loaded.');
   const data = await response.json();
-  if (!Array.isArray(data.objects) || !data.objects.length || !/^[a-f\d]{64}$/i.test(data.sha256)) {
+  if (!validSnapshot(data) || !/^[a-f\d]{64}$/i.test(data.sha256)) {
     throw new Error('The catalogue snapshot failed validation.');
-  }
-  for (const item of data.objects) {
-    if (!/^\d{1,6}$/.test(item.catalogueId)
-        || item.line1.slice(2, 7).trim() !== item.catalogueId
-        || item.line2.slice(2, 7).trim() !== item.catalogueId
-        || !asIsoEpoch(item.line1)) {
-      throw new Error('The catalogue contains an invalid entry.');
-    }
   }
   snapshot = data;
   catalogue = data.objects;
@@ -371,7 +282,7 @@ async function loadCatalogue() {
   elements.hash.textContent = data.sha256;
   updateResults();
   if (!selected) {
-    elements.time.value = dateInputValue(new Date());
+    elements.time.value = formatUtcInput(new Date());
     selectObject(catalogue[0]);
   }
   setNotice(`${catalogue.length} station${catalogue.length === 1 ? '' : 's'} loaded · ${data.source} · bundled data may be stale.`, 'success');
@@ -405,9 +316,9 @@ elements.search.addEventListener('input', updateResults);
 elements.time.addEventListener('input', updatePosition);
 elements.exportButton.addEventListener('click', exportCsv);
 elements.refreshButton.addEventListener('click', requestRefresh);
-$('now').addEventListener('click', () => { elements.time.value = dateInputValue(new Date()); updatePosition(); });
-$('back').addEventListener('click', () => { const date = getSelectedDate(); if (date) { date.setMinutes(date.getMinutes() - 10); elements.time.value = dateInputValue(date); updatePosition(); } });
-$('forward').addEventListener('click', () => { const date = getSelectedDate(); if (date) { date.setMinutes(date.getMinutes() + 10); elements.time.value = dateInputValue(date); updatePosition(); } });
+$('now').addEventListener('click', () => { elements.time.value = formatUtcInput(new Date()); updatePosition(); });
+$('back').addEventListener('click', () => { const date = getSelectedDate(); if (date) { date.setMinutes(date.getMinutes() - 10); elements.time.value = formatUtcInput(date); updatePosition(); } });
+$('forward').addEventListener('click', () => { const date = getSelectedDate(); if (date) { date.setMinutes(date.getMinutes() + 10); elements.time.value = formatUtcInput(date); updatePosition(); } });
 $('view-2d').addEventListener('click', () => switchView('2d'));
 $('view-3d').addEventListener('click', () => switchView('3d'));
 window.addEventListener('resize', drawTrack);
