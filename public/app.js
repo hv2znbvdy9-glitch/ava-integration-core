@@ -31,6 +31,22 @@ let snapshot = null;
 let latestPosition = null;
 let activeView = '2d';
 let cesiumViewer = null;
+let refreshTimer = null;
+
+function applyRefreshCooldown(unlockAt) {
+  const boundedUnlockAt = Math.min(unlockAt, Date.now() + 2 * 60 * 60 * 1000);
+  const remaining = boundedUnlockAt - Date.now();
+  elements.refreshButton.disabled = remaining > 0;
+  if (refreshTimer) clearTimeout(refreshTimer);
+  if (remaining > 0) {
+    refreshTimer = setTimeout(() => {
+      elements.refreshButton.disabled = false;
+      try { localStorage.removeItem('ava-orbit-refresh-unlock-at'); } catch {}
+    }, Math.min(remaining + 25, 2 ** 31 - 1));
+  } else {
+    try { localStorage.removeItem('ava-orbit-refresh-unlock-at'); } catch {}
+  }
+}
 
 function setNotice(message, kind = '') {
   elements.notice.textContent = message;
@@ -79,6 +95,8 @@ function updatePosition() {
   if (!date) {
     elements.status.textContent = 'Enter a valid UTC time.';
     elements.status.className = 'position-status warning';
+    clearMetrics();
+    drawTrack();
     return;
   }
   const result = propagatePosition(selected, date);
@@ -131,7 +149,9 @@ function sampleTrack() {
     const geo = eciToGeodetic(result.position, gstime(date));
     const latitude = radiansToDegrees(geo.latitude);
     const longitude = radiansToDegrees(geo.longitude);
-    if (Number.isFinite(latitude) && Number.isFinite(longitude)) samples.push({ latitude, longitude, date });
+    if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
+      samples.push({ latitude, longitude, altitudeKm: geo.height, date });
+    }
   }
   return samples;
 }
@@ -214,7 +234,11 @@ function draw3d(samples) {
     }
     cesiumViewer.entities.removeAll();
     if (samples.length) {
-      const positions = samples.map((point) => Cesium.Cartesian3.fromDegrees(point.longitude, point.latitude, 0));
+      const positions = samples.map((point) => Cesium.Cartesian3.fromDegrees(
+        point.longitude,
+        point.latitude,
+        Math.max(0, point.altitudeKm * 1000),
+      ));
       cesiumViewer.entities.add({
         polyline: { positions, width: 2, material: Cesium.Color.fromCssColorString('#73e5b3') },
       });
@@ -289,7 +313,9 @@ async function loadCatalogue() {
 }
 
 async function requestRefresh() {
-  elements.refreshButton.disabled = true;
+  const unlockAt = Date.now() + 2 * 60 * 60 * 1000;
+  try { localStorage.setItem('ava-orbit-refresh-unlock-at', String(unlockAt)); } catch {}
+  applyRefreshCooldown(unlockAt);
   setNotice('Requesting one manual refresh from CelesTrak…');
   try {
     const response = await fetch('/api/refresh', {
@@ -298,7 +324,16 @@ async function requestRefresh() {
       body: '{}',
     });
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error ?? `Refresh failed (${response.status}).`);
+    if (!response.ok) {
+      if (result.retryAt) {
+        const retryAt = Date.parse(result.retryAt);
+        if (Number.isFinite(retryAt)) {
+          try { localStorage.setItem('ava-orbit-refresh-unlock-at', String(retryAt)); } catch {}
+          applyRefreshCooldown(retryAt);
+        }
+      }
+      throw new Error(result.error ?? `Refresh failed (${response.status}).`);
+    }
     snapshot = result;
     catalogue = result.objects;
     selected = null;
@@ -306,9 +341,6 @@ async function requestRefresh() {
     setNotice(`Catalogue refreshed at ${result.retrievedAt}. Next attempt is available after two hours.`, 'success');
   } catch (error) {
     setNotice(`${error.message} The last usable snapshot remains available.`, 'warning');
-    elements.refreshButton.disabled = true;
-    const retryAt = error.retryAt;
-    if (retryAt) elements.refreshButton.title = `Try after ${retryAt}`;
   }
 }
 
@@ -322,5 +354,11 @@ $('forward').addEventListener('click', () => { const date = getSelectedDate(); i
 $('view-2d').addEventListener('click', () => switchView('2d'));
 $('view-3d').addEventListener('click', () => switchView('3d'));
 window.addEventListener('resize', drawTrack);
+window.addEventListener('load', drawTrack);
+
+try {
+  const storedUnlockAt = Number(localStorage.getItem('ava-orbit-refresh-unlock-at'));
+  if (Number.isFinite(storedUnlockAt) && storedUnlockAt > 0) applyRefreshCooldown(storedUnlockAt);
+} catch {}
 
 loadCatalogue().catch((error) => setNotice(error.message, 'warning'));

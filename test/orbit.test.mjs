@@ -5,18 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { once } from 'node:events';
+import { request as httpRequest } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import {
   epochForObject,
   formatUtcInput,
-  isRefreshAllowed,
   makeCsv,
   parseUtcInput,
   propagatePosition,
   validCatalogueId,
   validSnapshot,
 } from '../public/orbit-core.js';
-import { parseOmm, persistSnapshot, startServer } from '../server.mjs';
+import { canRefresh, parseOmm, persistSnapshot, startServer } from '../server.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const bundled = JSON.parse(await readFile(path.join(ROOT, 'data/stations.json'), 'utf8'));
@@ -48,7 +48,12 @@ test('parses public OMM data with six-digit catalogue IDs', () => {
   };
   const parsed = parseOmm(JSON.stringify([record]));
   assert.equal(parsed[0].catalogueId, '123456');
-  assert.equal(validSnapshot({ objects: parsed }), true);
+  assert.equal(validSnapshot({
+    objects: parsed,
+    source: 'test',
+    sourceUrl: 'https://celestrak.org/',
+    retrievedAt: new Date().toISOString(),
+  }), true);
   assert.throws(() => parseOmm(JSON.stringify([{ ...record, MEAN_MOTION: 'invalid' }])));
 });
 
@@ -86,10 +91,15 @@ test('CSV includes validated source, epoch, retrieval and snapshot hash provenan
   assert.ok(csv.includes(snapshot.sha256));
   assert.ok(csv.includes(epochForObject(station)));
   assert.equal(makeCsv(snapshot, station, { ...position, latitude: 100 }), null);
+  assert.equal(makeCsv(snapshot, station, {
+    ...position,
+    time: new Date(Date.parse(position.time) + 8 * 24 * 60 * 60 * 1000).toISOString(),
+  }), null);
 });
 
 test('CSV neutralizes spreadsheet formula prefixes in external text fields', () => {
   const item = { ...station, name: '=HYPERLINK("https://example.invalid")' };
+  item.omm = { ...station.omm, OBJECT_NAME: item.name };
   const snapshot = { ...bundled, objects: [item], sha256: 'a'.repeat(64) };
   const position = propagatePosition(station, new Date(epochForObject(station))).position;
   assert.match(makeCsv(snapshot, item, position), /"'=HYPERLINK/);
@@ -97,9 +107,9 @@ test('CSV neutralizes spreadsheet formula prefixes in external text fields', () 
 
 test('manual refresh window allows one attempt per two hours', () => {
   const last = 1_000_000;
-  assert.equal(isRefreshAllowed(last, last + 7_199_999), false);
-  assert.equal(isRefreshAllowed(last, last + 7_200_000), true);
-  assert.equal(isRefreshAllowed(Number.NaN, last), true);
+  assert.equal(canRefresh(last, last + 7_199_999), false);
+  assert.equal(canRefresh(last, last + 7_200_000), true);
+  assert.equal(canRefresh(Number.NaN, last), true);
 });
 
 test('invalid replacement preserves the last valid snapshot file', async () => {
@@ -124,8 +134,21 @@ test('HTTP server serves the catalogue and rejects path traversal', async () => 
   const value = await response.json();
   assert.ok(/^[a-f\d]{64}$/i.test(value.sha256));
   assert.equal(value.objects[0].catalogueId, station.catalogueId);
-  assert.equal((await fetch(`${baseUrl}/../server.mjs`)).status, 400);
-  assert.equal((await fetch(`${baseUrl}/%2e%2e/server.mjs`)).status, 400);
+  const rawStatus = (requestPath) => new Promise((resolve, reject) => {
+    const request = httpRequest({
+      hostname: '127.0.0.1',
+      port: server.address().port,
+      method: 'GET',
+      path: requestPath,
+    }, (result) => {
+      result.resume();
+      resolve(result.statusCode);
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  assert.equal(await rawStatus('/../server.mjs'), 400);
+  assert.equal(await rawStatus('/%2e%2e/server.mjs'), 400);
   assert.equal((await fetch(`${baseUrl}/server.mjs`)).status, 404);
 });
 

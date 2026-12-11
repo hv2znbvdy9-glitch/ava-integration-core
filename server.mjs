@@ -48,13 +48,18 @@ function validObject(object) {
     && typeof object.name === 'string'
     && object.name.trim().length > 0
     && typeof object.catalogueId === 'string'
-    && /^\d{1,6}$/.test(object.catalogueId)
+    && /^[1-9]\d{0,5}$/.test(object.catalogueId)
     && omm
     && Number.isInteger(Number(omm.NORAD_CAT_ID))
+    && Number(omm.NORAD_CAT_ID) > 0
+    && Number(omm.NORAD_CAT_ID) <= 999999
     && String(omm.NORAD_CAT_ID) === object.catalogueId
     && typeof omm.OBJECT_NAME === 'string'
+    && object.name === omm.OBJECT_NAME
     && typeof omm.EPOCH === 'string'
     && !Number.isNaN(Date.parse(omm.EPOCH))
+    && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z?$/.test(omm.EPOCH)
+    && new Date(`${omm.EPOCH.endsWith('Z') ? omm.EPOCH : `${omm.EPOCH}Z`}`).toISOString().slice(0, 19) === omm.EPOCH.slice(0, 19)
     && ['MEAN_MOTION', 'ECCENTRICITY', 'INCLINATION', 'RA_OF_ASC_NODE',
       'ARG_OF_PERICENTER', 'MEAN_ANOMALY', 'BSTAR', 'MEAN_MOTION_DOT', 'MEAN_MOTION_DDOT']
       .every((field) => Number.isFinite(Number(omm[field])))
@@ -64,6 +69,10 @@ function validObject(object) {
 }
 
 export { validObject };
+
+export function canRefresh(lastAttempt, now = Date.now()) {
+  return !Number.isFinite(lastAttempt) || now - lastAttempt >= REFRESH_INTERVAL_MS;
+}
 
 export function parseOmm(text) {
   let records;
@@ -126,10 +135,11 @@ async function refreshCatalogue() {
   try {
     const result = await fetch(SOURCE_URL, {
       signal: controller.signal,
-      headers: { Accept: 'text/plain' },
+      redirect: 'error',
+      headers: { Accept: 'application/json' },
     });
     if (!result.ok) throw new Error(`CelesTrak returned HTTP ${result.status}`);
-    const objects = parseOmm(await result.text());
+    const objects = parseOmm(await readResponseText(result, 5 * 1024 * 1024));
     const snapshot = {
       source: 'CelesTrak public GP catalogue — stations',
       sourceUrl: SOURCE_URL,
@@ -140,6 +150,24 @@ async function refreshCatalogue() {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function readResponseText(response, maximumBytes) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Empty CelesTrak response');
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maximumBytes) {
+      await reader.cancel();
+      throw new Error('CelesTrak response exceeded the size limit');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function createServer() {
@@ -183,9 +211,12 @@ function createServer() {
       return;
     }
     const id = browserId(request, response);
-    const lastAttempt = refreshAttempts.get(id) ?? 0;
     const now = Date.now();
-    if (now - lastAttempt < REFRESH_INTERVAL_MS) {
+    for (const [browser, attemptedAt] of refreshAttempts) {
+      if (canRefresh(attemptedAt, now)) refreshAttempts.delete(browser);
+    }
+    const lastAttempt = refreshAttempts.get(id) ?? 0;
+    if (!canRefresh(lastAttempt, now)) {
       sendJson(response, 429, {
         error: 'Refresh limit reached; wait two hours before another attempt',
         retryAt: new Date(lastAttempt + REFRESH_INTERVAL_MS).toISOString(),
@@ -221,7 +252,7 @@ function createServer() {
 export function startServer(port = PORT) {
   const server = createServer();
   server.listen(port, HOST, () => {
-    console.log(`AVA Orbit is running at http://${HOST}:${port}`);
+    console.log(`AVA Orbit is running at http://${HOST}:${server.address().port}`);
   });
   return server;
 }

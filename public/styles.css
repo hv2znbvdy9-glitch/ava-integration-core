@@ -77,6 +77,7 @@ h2 { margin: 0; font-size: 18px; letter-spacing: -.03em; }
 .view-button.selected { border-color: #3e7359; background: #1b3227; color: var(--accent); }
 .map-container { position: relative; height: clamp(260px, 36vw, 435px); margin-top: 14px; overflow: hidden; border: 1px solid #25352f; border-radius: 6px; background: #0a1111; }
 #ground-track, .globe { display: block; width: 100%; height: 100%; }
+#ground-track[hidden], .map-empty[hidden] { display: none; }
 .globe[hidden] { display: none; }
 .map-empty { position: absolute; inset: 0; display: grid; place-items: center; color: #71857b; font-size: 12px; pointer-events: none; }
 .map-caption { margin: 10px 0 0; color: var(--muted); font-size: 10px; line-height: 1.6; }

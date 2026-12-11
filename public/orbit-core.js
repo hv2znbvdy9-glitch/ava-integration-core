@@ -9,14 +9,18 @@ import {
 export const MAX_EPOCH_DISTANCE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function validCatalogueId(value) {
-  return typeof value === 'string' && /^\d{1,6}$/.test(value);
+  return typeof value === 'string' && /^[1-9]\d{0,5}$/.test(value);
 }
 
 export function epochForObject(object) {
   const epoch = object?.omm?.EPOCH;
-  if (typeof epoch !== 'string') return null;
-  const timestamp = Date.parse(epoch);
-  return Number.isNaN(timestamp) ? null : new Date(timestamp).toISOString();
+  const match = typeof epoch === 'string'
+    ? epoch.match(/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z?$/)
+    : null;
+  if (!match) return null;
+  const timestamp = Date.parse(`${epoch.endsWith('Z') ? epoch : `${epoch}Z`}`);
+  if (Number.isNaN(timestamp) || new Date(timestamp).toISOString().slice(0, 19) !== match[1]) return null;
+  return new Date(timestamp).toISOString();
 }
 
 export function parseUtcInput(value) {
@@ -63,10 +67,6 @@ export function propagatePosition(object, date) {
   }
 }
 
-export function isRefreshAllowed(lastAttempt, now = Date.now()) {
-  return !Number.isFinite(lastAttempt) || now - lastAttempt >= 2 * 60 * 60 * 1000;
-}
-
 export function validSnapshot(snapshot) {
   return Boolean(snapshot
     && Array.isArray(snapshot.objects)
@@ -74,7 +74,19 @@ export function validSnapshot(snapshot) {
     && snapshot.objects.every((item) => validCatalogueId(item.catalogueId)
       && typeof item.name === 'string' && item.name.length > 0
       && item.omm && String(item.omm.NORAD_CAT_ID) === item.catalogueId
-      && epochForObject(item)));
+      && Number.isInteger(Number(item.omm.NORAD_CAT_ID))
+      && Number(item.omm.NORAD_CAT_ID) > 0 && Number(item.omm.NORAD_CAT_ID) <= 999999
+      && ['MEAN_MOTION', 'ECCENTRICITY', 'INCLINATION', 'RA_OF_ASC_NODE',
+        'ARG_OF_PERICENTER', 'MEAN_ANOMALY', 'BSTAR', 'MEAN_MOTION_DOT', 'MEAN_MOTION_DDOT']
+        .every((field) => Number.isFinite(Number(item.omm[field])))
+      && Number(item.omm.MEAN_MOTION) > 0
+      && Number(item.omm.ECCENTRICITY) >= 0 && Number(item.omm.ECCENTRICITY) < 1
+      && typeof item.omm.OBJECT_NAME === 'string'
+      && item.name === item.omm.OBJECT_NAME
+      && epochForObject(item))
+    && typeof snapshot.source === 'string'
+    && typeof snapshot.sourceUrl === 'string'
+    && typeof snapshot.retrievedAt === 'string');
 }
 
 export function makeCsv(snapshot, object, position) {
@@ -83,7 +95,10 @@ export function makeCsv(snapshot, object, position) {
       || !Number.isFinite(position.longitude) || position.longitude < -180 || position.longitude > 180
       || !Number.isFinite(position.altitudeKm) || position.altitudeKm < 0
       || !Number.isFinite(position.speedKmPerSecond) || position.speedKmPerSecond <= 0
-      || typeof position.time !== 'string' || Number.isNaN(Date.parse(position.time))
+      || typeof position.time !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(position.time)
+      || !Number.isFinite(Date.parse(position.time))
+      || Math.abs(Date.parse(position.time) - Date.parse(epochForObject(object))) > MAX_EPOCH_DISTANCE_MS
+      || position.epoch !== epochForObject(object)
       || typeof snapshot.sha256 !== 'string' || !/^[a-f\d]{64}$/i.test(snapshot.sha256)
       || typeof snapshot.source !== 'string' || typeof snapshot.sourceUrl !== 'string'
       || typeof snapshot.retrievedAt !== 'string') return null;
