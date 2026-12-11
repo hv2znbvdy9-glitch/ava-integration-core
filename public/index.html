@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>AVA Orbit Observatory</title>
+    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="https://cesium.com/downloads/cesiumjs/releases/1.146/Build/Cesium/Widgets/widgets.css">
+    <script>window.CESIUM_BASE_URL = 'https://cesium.com/downloads/cesiumjs/releases/1.146/Build/Cesium/';</script>
+    <script defer src="https://cesium.com/downloads/cesiumjs/releases/1.146/Build/Cesium/Cesium.js"></script>
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="masthead">
+      <a class="brand" href="/" aria-label="AVA Orbit home">AVA <span>ORBIT</span></a>
+      <div class="masthead-meta"><span class="live-dot"></span> LOOPBACK OBSERVATORY <span class="divider">/</span> HUMAN · EVIDENCE · INTEGRITY</div>
+    </header>
+    <main>
+      <section class="intro">
+        <div>
+          <p class="eyebrow">PUBLIC STATION ELEMENTS · SGP4</p>
+          <h1>Orbital observatory</h1>
+          <p class="lede">Browse station elements, inspect propagated positions and export a provenance-bearing record.</p>
+        </div>
+        <div class="actions">
+          <button id="refresh" class="button secondary" type="button">Refresh catalogue</button>
+          <button id="export" class="button primary" type="button" disabled>Export position CSV</button>
+        </div>
+      </section>
+
+      <p id="notice" class="notice" role="status" aria-live="polite">Loading bundled catalogue…</p>
+
+      <div class="layout">
+        <aside class="catalogue panel">
+          <div class="panel-heading">
+            <div><p class="eyebrow">CATALOGUE</p><h2>Stations</h2></div>
+            <span id="count" class="count">—</span>
+          </div>
+          <label class="search-label" for="search">Search name or catalogue ID</label>
+          <input id="search" class="search" type="search" autocomplete="off" placeholder="e.g. ISS or 25544">
+          <ul id="results" class="results" aria-label="Station catalogue"></ul>
+          <div class="provenance">
+            <p class="eyebrow">SNAPSHOT PROVENANCE</p>
+            <dl>
+              <dt>Source</dt><dd id="source">—</dd>
+              <dt>Retrieved</dt><dd id="retrieved">—</dd>
+              <dt>SHA-256</dt><dd id="hash" class="hash">—</dd>
+            </dl>
+          </div>
+        </aside>
+
+        <section class="workspace">
+          <div class="panel telemetry">
+            <div class="object-heading">
+              <div><p class="eyebrow">SELECTED OBJECT</p><h2 id="object-name">Choose a station</h2></div>
+              <span id="object-id" class="object-id">NORAD —</span>
+            </div>
+            <div class="time-controls">
+              <label for="time">Simulation time (UTC)</label>
+              <input id="time" type="datetime-local" step="1">
+              <button id="now" class="button compact" type="button">Now</button>
+              <button id="back" class="button compact" type="button" aria-label="Go back ten minutes">−10m</button>
+              <button id="forward" class="button compact" type="button" aria-label="Go forward ten minutes">+10m</button>
+            </div>
+            <p id="position-status" class="position-status">Select a catalogue entry to calculate a position.</p>
+            <div class="metrics" aria-live="polite">
+              <div><span>LATITUDE</span><strong id="latitude">—</strong></div>
+              <div><span>LONGITUDE</span><strong id="longitude">—</strong></div>
+              <div><span>ALTITUDE</span><strong id="altitude">—</strong></div>
+              <div><span>SPEED</span><strong id="speed">—</strong></div>
+              <div><span>ORBITAL EPOCH</span><strong id="epoch">—</strong></div>
+            </div>
+          </div>
+
+          <div class="panel map-panel">
+            <div class="map-heading">
+              <div><p class="eyebrow">GROUND TRACK</p><h2>Selected orbit</h2></div>
+              <div class="view-switch" role="group" aria-label="Map view">
+                <button id="view-2d" class="view-button selected" type="button" aria-pressed="true">2D</button>
+                <button id="view-3d" class="view-button" type="button" aria-pressed="false">3D globe</button>
+              </div>
+            </div>
+            <div id="map" class="map-container">
+              <canvas id="ground-track" aria-label="2D projected ground track"></canvas>
+              <div id="globe" class="globe" hidden></div>
+              <div id="map-empty" class="map-empty">Select an object to view its orbital path.</div>
+            </div>
+            <p class="map-caption">The line shows one approximate orbital period centered on the selected time. Propagation is withheld beyond seven days from the element epoch.</p>
+          </div>
+        </section>
+      </div>
+      <footer>Data updates are manual. The bundled reference element is dated by its epoch and is not a live feed. Satellite.js 6.0.1 · CesiumJS 1.146.</footer>
+    </main>
+  </body>
+</html>

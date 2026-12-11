@@ -1,4 +1,12 @@
 {
+  "name": "ava-integration-core",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "orbit:start": "node server.mjs",
+    "test": "node --test"
+  },
   "dependencies": {
     "satellite.js": "6.0.1"
   }
